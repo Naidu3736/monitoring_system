@@ -15,13 +15,6 @@ __pycache__/
 # test
 test/
 
-<<<<<<< HEAD
 # log files
-.log
-||||||| ab49310
-test/
-=======
-# logs files
 *.log
->>>>>>> linux
 logs/
