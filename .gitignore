@@ -17,3 +17,4 @@ test/
 
 # logs files
 *.log
+logs/
