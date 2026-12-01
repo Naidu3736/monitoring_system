@@ -2,6 +2,7 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 
 from dotenv import dotenv_values, load_dotenv
 from hub.alerts.alert import Alert
@@ -51,7 +52,7 @@ def _load_smtp() -> SmtpConfig | None:
     password = os.getenv("SMTP_PASSWORD")
     sender = os.getenv("SMTP_SENDER")
 
-    if not any((host, port, username, password, sender)):
+    if not any((host, username, password, sender)):
         return None
 
     if not (host and port and username and password and sender):
@@ -82,6 +83,14 @@ def _load_smtp() -> SmtpConfig | None:
     )
 
 
+def _load_alert_log_file() -> str:
+    log_file = Path(os.getenv("ALERT_LOG_FILE") or "logs/alerts.log")
+    data_directory = os.getenv("MONITORING_DATA_DIR")
+    if data_directory and not log_file.is_absolute():
+        log_file = Path(data_directory) / log_file
+    return str(log_file)
+
+
 def load_config() -> Config:
     env_path = Path(__file__).parent / ".env"
     _ = load_dotenv(env_path)
@@ -95,7 +104,7 @@ def load_config() -> Config:
     return Config(
         host=os.getenv("HUB_HOST", "0.0.0.0"),
         port=port,
-        log_file=os.getenv("ALERT_LOG_FILE", "logs/alerts.log"),
+        log_file=_load_alert_log_file(),
         lab_name=(lab_name or "").strip() or "Sin especificar",
         telegram=_load_telegram(),
         smtp=_load_smtp(),
@@ -123,7 +132,7 @@ def build_alerts(config: Config) -> list[Alert]:
     return alerts
 
 
-def main() -> None:
+def run(stop_event: Event | None = None) -> None:
     config = load_config()
     logging.basicConfig(level=logging.INFO)
 
@@ -143,9 +152,13 @@ def main() -> None:
         logging.getLogger(__name__).info(
             "Hub escuchando en %s:%s", config.host, config.port
         )
-        server.serve_forever()
+        server.serve_forever(stop_event)
     finally:
         alert_manager.close()
+
+
+def main() -> None:
+    run()
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ import json
 import selectors
 import socket
 from collections.abc import Callable
+from threading import Event
 from typing import TypedDict, TypeGuard
 
 from hub.alerts.alert_manager import AlertManager
@@ -54,10 +55,13 @@ class Server:
         self._socket.setblocking(False)
         _ = self._sel.register(self._socket, selectors.EVENT_READ, self._accept)
 
-    def serve_forever(self) -> None:
+    def serve_forever(self, stop_event: Event | None = None) -> None:
         try:
-            while True:
-                events = self._sel.select(timeout=self._timeout)
+            while stop_event is None or not stop_event.is_set():
+                timeout = self._timeout
+                if stop_event is not None:
+                    timeout = min(timeout, 1.0) if timeout is not None else 1.0
+                events = self._sel.select(timeout=timeout)
                 for key, _ in events:
                     callback: object = key.data
                     fileobj = key.fileobj

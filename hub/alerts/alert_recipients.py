@@ -6,7 +6,8 @@ from collections.abc import Iterable
 from pathlib import Path
 
 _HUB_DIRECTORY = Path(__file__).parents[1]
-ALERT_RECIPIENTS_FILE = _HUB_DIRECTORY / ".alert_recipients.json"
+_DATA_DIRECTORY = Path(os.getenv("MONITORING_DATA_DIR", str(_HUB_DIRECTORY)))
+ALERT_RECIPIENTS_FILE = _DATA_DIRECTORY / ".alert_recipients.json"
 _EMAIL_KEY = "email"
 _TELEGRAM_KEY = "telegram"
 

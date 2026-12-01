@@ -55,15 +55,17 @@ def create_monitor(client: ClientPC) -> Monitor:
     raise OSError(f"Unsupported operating system: {sys.platform}")
 
 
-def main() -> None:
+def main(stop_event: Event | None = None) -> None:
     config = load_config()
-    stop_event = Event()
+    service_stop_event = stop_event or Event()
 
-    def stop_monitor(_signum: int, _frame: FrameType | None) -> None:
-        stop_event.set()
+    if stop_event is None:
 
-    signal.signal(signal.SIGINT, stop_monitor)
-    signal.signal(signal.SIGTERM, stop_monitor)
+        def stop_monitor(_signum: int, _frame: FrameType | None) -> None:
+            service_stop_event.set()
+
+        signal.signal(signal.SIGINT, stop_monitor)
+        signal.signal(signal.SIGTERM, stop_monitor)
 
     client = ClientPC(**config)
     monitor = create_monitor(client)
@@ -71,7 +73,7 @@ def main() -> None:
     try:
         client.connect()
         monitor.start_monitor()
-        stop_event.wait()
+        service_stop_event.wait()
     finally:
         monitor.stop_monitor()
         client.close()
