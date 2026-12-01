@@ -35,11 +35,13 @@ class Server:
         port: int,
         alert_manager: AlertManager,
         timeout: float | None = None,
+        lab_name: str = "Sin especificar",
     ):
         self._host = host
         self._port = port
         self._alert_manager = alert_manager
         self._timeout = timeout
+        self._lab_name = lab_name
         self._socket: socket.socket | None = None
         self._sel = selectors.DefaultSelector()
         self._buffers: dict[int, bytearray] = {}
@@ -106,6 +108,7 @@ class Server:
         print(f"[<] {sock.getpeername()}: {report}")
         self._alert_manager.process(
             message=(
+                f"Laboratorio: {self._lab_name}\n"
                 f"Acción '{report['action']}' en el dispositivo "
                 f"'{report['device_name']}/{report['sys_name']}'"
             ),

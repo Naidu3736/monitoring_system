@@ -3,7 +3,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from hub.alerts.alert import Alert
 from hub.alerts.alert_manager import AlertManager
 from hub.alerts.email_alert import EmailAlert
@@ -33,6 +33,7 @@ class Config:
     host: str
     port: int
     log_file: str
+    lab_name: str
     telegram: TelegramConfig | None
     smtp: SmtpConfig | None
 
@@ -92,7 +93,9 @@ def _load_smtp() -> SmtpConfig | None:
 
 
 def load_config() -> Config:
-    _ = load_dotenv(Path(__file__).parent / ".env")
+    env_path = Path(__file__).parent / ".env"
+    _ = load_dotenv(env_path)
+    lab_name = os.getenv("LAB_NAME") or dotenv_values(env_path).get("LAB_NAME")
 
     try:
         port = int(os.getenv("HUB_PORT", "5000"))
@@ -103,6 +106,7 @@ def load_config() -> Config:
         host=os.getenv("HUB_HOST", "0.0.0.0"),
         port=port,
         log_file=os.getenv("ALERT_LOG_FILE", "logs/alerts.log"),
+        lab_name=(lab_name or "").strip() or "Sin especificar",
         telegram=_load_telegram(),
         smtp=_load_smtp(),
     )
@@ -142,6 +146,7 @@ def main() -> None:
         host=config.host,
         port=config.port,
         alert_manager=alert_manager,
+        lab_name=config.lab_name,
     )
 
     try:
