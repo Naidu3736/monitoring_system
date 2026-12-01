@@ -25,7 +25,7 @@ class Monitor(ABC):
         pass
 
     @abstractmethod
-    def _on_device_desconnected(self):
+    def _on_device_disconnected(self):
         pass
 
     @abstractmethod

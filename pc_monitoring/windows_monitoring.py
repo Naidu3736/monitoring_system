@@ -1,22 +1,37 @@
+import re
 from threading import Event, Lock, Thread
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+import pythoncom
 import wmi
 
 from pc_monitoring.client.pc_client import ClientPC
-from pc_monitoring.monitor import DeviceType, Monitor
+from pc_monitoring.monitor import Monitor
+
+# Dispositivo USB físico: USB\VID_xxxx&PID_xxxx\<serie>, sin &MI_ (interfaz)
+_USB_DEVICE = re.compile(r'^USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}\\[^\\]+$')
+
+
+def _is_usb_device(device: Any) -> bool:
+    pnp_id = str(getattr(device, 'PNPDeviceID', None) or '').upper()
+    return bool(_USB_DEVICE.match(pnp_id))
 
 
 class MonitorWindows(Monitor):
-    WINDOWS_CLASSES = {
-        DeviceType.KEYBOARD: 'Win32_Keyboard',
-        DeviceType.MOUSE: 'Win32_PointingDevice',
-        DeviceType.MONITOR: 'Win32_DesktopMonitor',
+    # (clase WMI, notificaciones que se vigilan, filtro opcional)
+    WATCHES = (
+        ('Win32_PnPEntity', ('Creation', 'Deletion'), _is_usb_device),
+        ('Win32_DesktopMonitor', ('Creation', 'Deletion', 'Modification'), None),
+    )
+
+    NOTIFICATIONS = {
+        'Creation': 'add',
+        'Deletion': 'remove',
+        'Modification': 'change',
     }
 
-    def __init__(self, client: Optional[ClientPC] = None,):
+    def __init__(self, client: Optional[ClientPC] = None):
         super().__init__()
-        self._device_types = list(DeviceType)
         self._client = client
         self._devices_lock = Lock()
         self._stop_event = Event()
@@ -27,10 +42,19 @@ class MonitorWindows(Monitor):
         self.__load_connected_devices()
 
     def __load_connected_devices(self):
-        for device_type in self._device_types:
-            class_name = self.WINDOWS_CLASSES[device_type]
+        seen_devices = set()
+
+        for class_name, _, predicate in self.WATCHES:
             for device in getattr(self._wmi, class_name)():
-                device_info = self._get_device_info(device, device_type)
+                if predicate and not predicate(device):
+                    continue
+
+                device_id = self.__get_device_id(device)
+                if device_id in seen_devices:
+                    continue
+
+                seen_devices.add(device_id)
+                device_info = self._get_device_info(device)
                 device_info['action'] = 'add'
                 self._on_device_connected(device_info)
 
@@ -41,12 +65,12 @@ class MonitorWindows(Monitor):
         self._stop_event.clear()
         self._workers = []
 
-        for device_type in self._device_types:
-            for action in ('Creation', 'Deletion', 'Modification'):
+        for class_name, notifications, predicate in self.WATCHES:
+            for notification in notifications:
                 worker = Thread(
                     target=self.__consume_watcher,
-                    args=(device_type, action),
-                    name=f'MonitorWindows-{device_type.value}-{action}',
+                    args=(class_name, notification, predicate),
+                    name=f'MonitorWindows-{class_name}-{notification}',
                     daemon=True,
                 )
                 worker.start()
@@ -65,31 +89,51 @@ class MonitorWindows(Monitor):
         self._workers = []
         self._is_running = False
 
-    def __consume_watcher(self, device_type: DeviceType, action: str):
-        connection = wmi.WMI()
-        watcher = connection.watch_for(
-            notification_type=action,
-            wmi_class=self.WINDOWS_CLASSES[device_type],
-        )
+    def __consume_watcher(
+        self,
+        class_name: str,
+        notification: str,
+        predicate: Optional[Callable[[Any], bool]],
+    ):
+        pythoncom.CoInitialize()
+        try:
+            connection = wmi.WMI()
+            watcher = connection.watch_for(
+                notification_type=notification,
+                wmi_class=class_name,
+            )
+            action = self.NOTIFICATIONS[notification]
 
-        while not self._stop_event.is_set():
-            try:
-                device = watcher(timeout_ms=1000)
-            except wmi.x_wmi_timed_out:
-                continue
+            while not self._stop_event.is_set():
+                try:
+                    device = watcher(timeout_ms=1000)
+                except wmi.x_wmi_timed_out:
+                    continue
 
-            device_info = self._get_device_info(device, device_type)
-            device_info['action'] = {
-                'Creation': 'add',
-                'Deletion': 'remove',
-                'Modification': 'change',
-            }[action]
-            if action == 'Deletion':
-                self._on_device_disconnected(device_info['sys_name'])
-            else:
-                self._on_device_connected(device_info)
+                if predicate and not predicate(device):
+                    continue
 
-            self.__send_report(device_info)
+                device_info = self._get_device_info(device)
+                device_info['action'] = action
+                device_id = device_info['sys_name']
+
+                if action == 'remove':
+                    with self._devices_lock:
+                        stored = self._devices.get(device_id)
+                    if stored is None:
+                        continue
+                    device_info['device_name'] = stored['device_name']
+                    self._on_device_disconnected(device_id)
+                else:
+                    with self._devices_lock:
+                        already_known = device_id in self._devices
+                    if action == 'add' and already_known:
+                        continue
+                    self._on_device_connected(device_info)
+
+                self.__send_report(device_info)
+        finally:
+            pythoncom.CoUninitialize()
 
     def _on_device_connected(self, device_info: dict):
         device_id = device_info['sys_name']
@@ -107,7 +151,7 @@ class MonitorWindows(Monitor):
         with self._devices_lock:
             return [dict(device) for device in self._devices.values()]
 
-    def _get_device_info(self, device: Any, device_type: DeviceType) -> Dict[str, Any]:
+    def _get_device_info(self, device: Any) -> Dict[str, Any]:
         device_id = self.__get_device_id(device)
         return {
             'device_name': self.__get_property(device, 'Name') or device_id,
