@@ -106,11 +106,17 @@ class Server:
 
     def _on_message(self, sock: socket.socket, report: DeviceReport) -> None:
         print(f"[<] {sock.getpeername()}: {report}")
+        action_labels = {
+            "add": "Conectado",
+            "remove": "Desconectado",
+            "change": "Actualizado",
+        }
         self._alert_manager.process(
             message=(
-                f"Laboratorio: {self._lab_name}\n"
-                f"Acción '{report['action']}' en el dispositivo "
-                f"'{report['device_name']}/{report['sys_name']}'"
+                f"📍 Laboratorio: {self._lab_name}\n"
+                f"⚡ Evento: {action_labels.get(report['action'], report['action'])}\n"
+                f"🔌 Dispositivo: {report['device_name']}\n"
+                f"🆔 Identificador: {report['sys_name']}"
             ),
             device=report["pc_name"],
         )

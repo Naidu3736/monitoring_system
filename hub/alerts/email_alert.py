@@ -1,5 +1,6 @@
 import smtplib
 from email.message import EmailMessage
+from html import escape
 from pathlib import Path
 
 from .alert import Alert
@@ -49,8 +50,33 @@ class EmailAlert(Alert):
         email = EmailMessage()
         email["From"] = self._sender
         email["To"] = ", ".join(recipients)
-        email["Subject"] = f"Alerta de monitoreo: {device}"
-        email.set_content(f"Dispositivo: {device}\n\n{message}")
+        email["Subject"] = f"🔔 Alerta de monitoreo — {device}"
+        email.set_content(
+            f"🔔 ALERTA DE MONITOREO\n\n"
+            f"💻 Equipo: {device}\n\n"
+            f"{message}\n\n"
+            "Este es un mensaje automático del sistema de monitoreo."
+        )
+        email.add_alternative(
+            (
+                "<html><body style='margin:0;padding:24px;background:#f1f5f9;"
+                "font-family:Arial,sans-serif;color:#172033'>"
+                "<div style='max-width:560px;margin:auto;padding:28px;"
+                "background:#fff;border-radius:12px;border:1px solid #dbe3ee'>"
+                "<div style='font-size:13px;font-weight:bold;letter-spacing:1px;"
+                "color:#2563eb'>MONITOREO</div>"
+                "<h2 style='margin:10px 0 22px'>🔔 Alerta de dispositivo</h2>"
+                "<p style='margin:0 0 18px;padding:12px 14px;"
+                "background:#eff6ff;border-radius:8px'>"
+                f"💻 <strong>Equipo:</strong> {escape(device)}</p>"
+                "<div style='line-height:1.7;white-space:pre-line'>"
+                f"{escape(message)}</div>"
+                "<hr style='margin:24px 0;border:0;border-top:1px solid #e2e8f0'>"
+                "<small style='color:#64748b'>Mensaje automático del sistema "
+                "de monitoreo.</small></div></body></html>"
+            ),
+            subtype="html",
+        )
 
         with smtplib.SMTP(
             self._smtp_host,

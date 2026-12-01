@@ -1,3 +1,5 @@
+from html import escape
+
 import requests
 
 from .alert import Alert
@@ -23,14 +25,22 @@ class TelegramAlert(Alert):
         if not chat_ids:
             raise RuntimeError("No hay chat IDs de Telegram configurados")
 
-        text = f"[{device}]\n{message}"
+        text = (
+            f"🔔 <b>Alerta de monitoreo</b>\n\n"
+            f"💻 <b>Equipo:</b> {escape(device)}\n\n"
+            f"{escape(message)}"
+        )
         failures: list[str] = []
 
         for chat_id in chat_ids:
             try:
                 response = requests.post(
                     self._url,
-                    data={"chat_id": chat_id, "text": text},
+                    data={
+                        "chat_id": chat_id,
+                        "text": text,
+                        "parse_mode": "HTML",
+                    },
                     timeout=self._timeout,
                 )
                 response.raise_for_status()
