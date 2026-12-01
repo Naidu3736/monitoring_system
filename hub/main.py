@@ -14,7 +14,6 @@ from hub.server.server import Server
 @dataclass(frozen=True)
 class TelegramConfig:
     token: str
-    chat_id: str
 
 
 @dataclass(frozen=True)
@@ -24,7 +23,6 @@ class SmtpConfig:
     username: str
     password: str
     sender: str
-    recipient: str
     use_tls: bool
 
 
@@ -40,15 +38,10 @@ class Config:
 
 def _load_telegram() -> TelegramConfig | None:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
-    if not token and not chat_id:
+    if not token:
         return None
-    if not token or not chat_id:
-        raise RuntimeError(
-            "TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID deben configurarse juntos"
-        )
-    return TelegramConfig(token=token, chat_id=chat_id)
+    return TelegramConfig(token=token)
 
 
 def _load_smtp() -> SmtpConfig | None:
@@ -57,19 +50,17 @@ def _load_smtp() -> SmtpConfig | None:
     username = os.getenv("SMTP_USERNAME")
     password = os.getenv("SMTP_PASSWORD")
     sender = os.getenv("SMTP_SENDER")
-    recipient = os.getenv("SMTP_RECIPIENT")
 
-    if not any((host, port, username, password, sender, recipient)):
+    if not any((host, port, username, password, sender)):
         return None
 
-    if not (host and port and username and password and sender and recipient):
+    if not (host and port and username and password and sender):
         required = {
             "SMTP_HOST": host,
             "SMTP_PORT": port,
             "SMTP_USERNAME": username,
             "SMTP_PASSWORD": password,
             "SMTP_SENDER": sender,
-            "SMTP_RECIPIENT": recipient,
         }
         missing = [name for name, value in required.items() if not value]
         raise RuntimeError(
@@ -87,7 +78,6 @@ def _load_smtp() -> SmtpConfig | None:
         username=username,
         password=password,
         sender=sender,
-        recipient=recipient,
         use_tls=os.getenv("SMTP_USE_TLS", "true").lower() == "true",
     )
 
@@ -116,7 +106,7 @@ def build_alerts(config: Config) -> list[Alert]:
     alerts: list[Alert] = []
 
     if config.telegram:
-        alerts.append(TelegramAlert(config.telegram.token, config.telegram.chat_id))
+        alerts.append(TelegramAlert(config.telegram.token))
 
     if config.smtp:
         alerts.append(
@@ -126,7 +116,6 @@ def build_alerts(config: Config) -> list[Alert]:
                 username=config.smtp.username,
                 password=config.smtp.password,
                 sender=config.smtp.sender,
-                recipient=config.smtp.recipient,
                 use_tls=config.smtp.use_tls,
             )
         )

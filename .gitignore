@@ -21,3 +21,6 @@ test/
 # log files
 *.log
 logs/
+
+# Destinatarios de alertas administrados en ejecución
+.alert_recipients.json
