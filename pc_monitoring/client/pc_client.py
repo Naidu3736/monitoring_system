@@ -1,8 +1,9 @@
-import socket
 import json
 import platform
+import socket
 from threading import RLock
-from typing import Any, Dict, Optional
+
+from pc_monitoring.monitor import DeviceInfo
 
 
 class ClientPC:
@@ -10,14 +11,14 @@ class ClientPC:
         self,
         host: str,
         port: int,
-        timeout: Optional[float] = None,
-        pc_name: Optional[str] = None,
+        timeout: float | None = None,
+        pc_name: str | None = None,
     ):
         self._host = host
         self._port = port
         self._timeout = timeout
         self._pc_name = pc_name or platform.node()
-        self._socket: Optional[socket.socket] = None
+        self._socket: socket.socket | None = None
         self._socket_lock = RLock()
 
     def connect(self):
@@ -34,22 +35,21 @@ class ClientPC:
                 raise ConnectionError(f"No se pudo conectar: {e}")
             self._socket = s
 
-
-    def send_report(self, report: Dict[str, Any]) -> None:
+    def send_report(self, report: DeviceInfo) -> None:
         message_data = {
             "pc_name": self._pc_name,
             **report,
         }
-        message = (
-            json.dumps(message_data, separators=(",", ":")) + "\n"
-        ).encode("utf-8")
+        message = (json.dumps(message_data, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
 
         with self._socket_lock:
             if self._socket is None:
                 self.connect()
 
             if self._socket is None:
-                raise ConnectionError('ClientPC no esta conectado')
+                raise ConnectionError("ClientPC no esta conectado")
 
             self._socket.sendall(message)
 

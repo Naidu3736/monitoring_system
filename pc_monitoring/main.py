@@ -1,45 +1,71 @@
 import os
 import signal
+import sys
+from pathlib import Path
 from threading import Event
+from types import FrameType
+from typing import TypedDict
 
+from dotenv import load_dotenv
 from pc_monitoring.client.pc_client import ClientPC
+from pc_monitoring.monitor import Monitor
 
 
-SERVER_HOST = os.getenv('MONITOR_SERVER_HOST', '127.0.0.1')
-SERVER_PORT = int(os.getenv('MONITOR_SERVER_PORT', '5000'))
-SERVER_TIMEOUT = float(os.getenv('MONITOR_SERVER_TIMEOUT', '10'))
-PC_NAME = os.getenv('MONITOR_PC_NAME', 'PC_CCOX_XX')
+class Config(TypedDict):
+    host: str
+    port: int
+    timeout: float
+    pc_name: str
 
 
-def create_monitor(client: ClientPC):
-    if os.name == 'posix':
+def load_config() -> Config:
+    _ = load_dotenv(Path(__file__).parent / ".env")
+
+    host = os.getenv("SERVER_HOST")
+    if not host:
+        raise RuntimeError("Falta la variable SERVER_HOST")
+
+    try:
+        port = int(os.getenv("SERVER_PORT", "5050"))
+        timeout = float(os.getenv("SERVER_TIMEOUT", "5"))
+    except ValueError as error:
+        raise RuntimeError(
+            "SERVER_PORT debe ser entero y SERVER_TIMEOUT debe ser numérico"
+        ) from error
+
+    return {
+        "host": host,
+        "port": port,
+        "timeout": timeout,
+        "pc_name": os.getenv("PC_NAME", "PC_CCOX_XX"),
+    }
+
+
+def create_monitor(client: ClientPC) -> Monitor:
+    if sys.platform.startswith("linux"):
         from pc_monitoring.linux_monitoring import MonitorLinux
 
         return MonitorLinux(client=client)
 
-    if os.name == 'nt':
+    if sys.platform == "win32":
         from pc_monitoring.windows_monitoring import MonitorWindows
 
         return MonitorWindows(client=client)
 
-    raise OSError(f'Unsupported operating system: {os.name}')
+    raise OSError(f"Unsupported operating system: {sys.platform}")
 
 
-def main():
+def main() -> None:
+    config = load_config()
     stop_event = Event()
 
-    def stop_monitor(*_):
+    def stop_monitor(_signum: int, _frame: FrameType | None) -> None:
         stop_event.set()
 
     signal.signal(signal.SIGINT, stop_monitor)
     signal.signal(signal.SIGTERM, stop_monitor)
 
-    client = ClientPC(
-        host=SERVER_HOST,
-        port=SERVER_PORT,
-        timeout=SERVER_TIMEOUT,
-        pc_name=PC_NAME
-    )
+    client = ClientPC(**config)
     monitor = create_monitor(client)
 
     try:
@@ -51,5 +77,5 @@ def main():
         client.close()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

@@ -5,7 +5,6 @@ from .alert import Alert
 
 
 class EmailAlert(Alert):
-
     def __init__(
         self,
         smtp_host: str,
@@ -53,9 +52,9 @@ class EmailAlert(Alert):
             self._smtp_port,
             timeout=self._timeout,
         ) as smtp:
-            smtp.ehlo()
+            _ = smtp.ehlo()
             if self._use_tls:
-                smtp.starttls()
-                smtp.ehlo()
-            smtp.login(self._username, self._password)
-            smtp.send_message(email)
+                _ = smtp.starttls()
+                _ = smtp.ehlo()
+            _ = smtp.login(self._username, self._password)
+            _ = smtp.send_message(email)

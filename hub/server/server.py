@@ -1,9 +1,32 @@
 import json
-import socket
 import selectors
-from typing import Dict, Optional
+import socket
+from collections.abc import Callable
+from typing import TypedDict, TypeGuard
 
 from hub.alerts.alert_manager import AlertManager
+
+
+class DeviceReport(TypedDict):
+    pc_name: str
+    device_name: str
+    action: str
+    sys_name: str
+
+
+def _is_device_report(value: object) -> TypeGuard[DeviceReport]:
+    if not isinstance(value, dict):
+        return False
+
+    return all(
+        isinstance(value.get(field), str)
+        for field in ("pc_name", "device_name", "action", "sys_name")
+    )
+
+
+def _is_callback(value: object) -> TypeGuard[Callable[[socket.socket], None]]:
+    return callable(value)
+
 
 class Server:
     def __init__(
@@ -11,15 +34,15 @@ class Server:
         host: str,
         port: int,
         alert_manager: AlertManager,
-        timeout: Optional[float] = None,
+        timeout: float | None = None,
     ):
         self._host = host
         self._port = port
         self._alert_manager = alert_manager
         self._timeout = timeout
-        self._socket: Optional[socket.socket] = None
+        self._socket: socket.socket | None = None
         self._sel = selectors.DefaultSelector()
-        self._buffers: Dict[int, bytearray] = {}  
+        self._buffers: dict[int, bytearray] = {}
 
     def start(self) -> None:
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -27,15 +50,20 @@ class Server:
         self._socket.bind((self._host, self._port))
         self._socket.listen()
         self._socket.setblocking(False)
-        self._sel.register(self._socket, selectors.EVENT_READ, self._accept)
+        _ = self._sel.register(self._socket, selectors.EVENT_READ, self._accept)
 
     def serve_forever(self) -> None:
         try:
             while True:
                 events = self._sel.select(timeout=self._timeout)
-                for key, mask in events:
-                    callback = key.data        
-                    callback(key.fileobj)      
+                for key, _ in events:
+                    callback: object = key.data
+                    fileobj = key.fileobj
+                    if not isinstance(fileobj, socket.socket) or not _is_callback(
+                        callback
+                    ):
+                        raise TypeError("El selector contiene una conexión inválida")
+                    callback(fileobj)
         except KeyboardInterrupt:
             pass
         finally:
@@ -46,7 +74,7 @@ class Server:
         client, addr = sock.accept()
         client.setblocking(False)
         self._buffers[client.fileno()] = bytearray()
-        self._sel.register(client, selectors.EVENT_READ, self._read)
+        _ = self._sel.register(client, selectors.EVENT_READ, self._read)
         print(f"[+] {addr}")
 
     def _read(self, sock: socket.socket) -> None:
@@ -64,39 +92,35 @@ class Server:
             buf.clear()
             buf.extend(rest)
             if line:
-                self._on_message(sock, json.loads(line))
+                try:
+                    payload: object = json.loads(line)
+                except json.JSONDecodeError as error:
+                    print(f"[!] JSON inválido de {sock.getpeername()}: {error}")
+                    continue
+                if not _is_device_report(payload):
+                    print(f"[!] Reporte inválido de {sock.getpeername()}")
+                    continue
+                self._on_message(sock, payload)
 
-    def _on_message(self, sock: socket.socket, report: dict) -> None:
-        required_fields = {"pc_name", "device_name", "action", "sys_name"}
-        missing_fields = required_fields - report.keys()
-        if missing_fields:
-            print(
-                f"[!] Reporte inválido de {sock.getpeername()}: "
-                f"faltan {', '.join(sorted(missing_fields))}"
-            )
-            return
-
+    def _on_message(self, sock: socket.socket, report: DeviceReport) -> None:
         print(f"[<] {sock.getpeername()}: {report}")
         self._alert_manager.process(
             message=(
                 f"Acción '{report['action']}' en el dispositivo "
                 f"'{report['device_name']}/{report['sys_name']}'"
             ),
-            device=f"{report['pc_name']}",
+            device=report["pc_name"],
         )
 
     def _disconnect(self, sock: socket.socket) -> None:
-        self._buffers.pop(sock.fileno(), None)
-        self._sel.unregister(sock)
+        _ = self._buffers.pop(sock.fileno(), None)
+        _ = self._sel.unregister(sock)
         sock.close()
 
     def close(self) -> None:
         for key in list(self._sel.get_map().values()):
-            try:
-                self._sel.unregister(key.fileobj)
+            _ = self._sel.unregister(key.fileobj)
+            if isinstance(key.fileobj, socket.socket):
                 key.fileobj.close()
-            except Exception:
-                pass
         self._sel.close()
-        if self._socket is not None:
-            self._socket.close()
+        self._socket = None

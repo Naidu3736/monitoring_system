@@ -1,9 +1,9 @@
 import requests
+
 from .alert import Alert
 
 
 class TelegramAlert(Alert):
-
     def __init__(
         self,
         bot_token: str,
