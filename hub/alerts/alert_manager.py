@@ -66,3 +66,6 @@ class AlertManager:
         self._handler.flush()
         self._logger.removeHandler(self._handler)
         self._handler.close()
+
+    def replace_alerts(self, alerts: Iterable[Alert]) -> None:
+        self._alerts = tuple(alerts)
