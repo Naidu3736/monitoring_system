@@ -1,7 +1,7 @@
 import hashlib
-import json
 from pathlib import Path
 
+from hub.database import Database
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -234,14 +234,13 @@ class VistaLogin(QWidget):
         repolir_widget(self.lbl_estado)
 
     def _cargar_usuarios(self) -> dict[str, str]:
-        RUTA_USUARIOS.parent.mkdir(parents=True, exist_ok=True)
-        if not RUTA_USUARIOS.exists():
-            default_users = {"admin": hash_password("admin123")}
-            with open(RUTA_USUARIOS, "w", encoding="utf-8") as f:
-                json.dump(default_users, f, indent=4)
-            return default_users
-        with open(RUTA_USUARIOS, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with Database() as database:
+            database.migrate_json(RUTA_USUARIOS, "users")
+            users = database.get_users()
+            if not users:
+                users = {"admin": hash_password("admin123")}
+                database.set_users(users)
+            return users
 
     def _verificar_login(self) -> None:
         if self._bloqueo_restante > 0:

@@ -1,6 +1,5 @@
 # pyright: reportUninitializedInstanceVariable=false
 
-import json
 from functools import partial
 from typing import Callable, Literal
 
@@ -12,6 +11,7 @@ from hub.alerts.alert_recipients import (
     save_chat_ids,
     save_recipients,
 )
+from hub.database import Database
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -32,11 +32,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..services.hub_bridge import (
+from ..services.hub_config import (
     DEFAULT_LOG_PATH,
-    HubServerThread,
     guardar_config_env,
     leer_config_env,
+    leer_estado_canales,
 )
 from .adm_panel import WidgetTopologiaLabs
 from .login import RUTA_USUARIOS, hash_password, repolir_widget
@@ -47,13 +47,13 @@ class VistaConfiguracion(QWidget):
 
     topologia_modificada = pyqtSignal()  # pyright: ignore[reportCallIssue]
     tema_cambiado = pyqtSignal(str)  # pyright: ignore[reportCallIssue]
+    canales_configurados = pyqtSignal(bool, bool)  # pyright: ignore[reportCallIssue]
 
     def __init__(
         self,
         usuario_actual: str,
         datos_laboratorios: dict[str, dict[str, list[str]]],
         tema_actual: str = "dark",
-        hub_thread: HubServerThread | None = None,
         log_callback: Callable[[str], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -61,7 +61,6 @@ class VistaConfiguracion(QWidget):
         self.usuario_actual = usuario_actual
         self.datos_laboratorios = datos_laboratorios
         self.tema_actual = tema_actual
-        self.hub_thread = hub_thread
         self.log_callback = log_callback
 
         root = QVBoxLayout(self)
@@ -205,7 +204,7 @@ class VistaConfiguracion(QWidget):
         head_l.addWidget(self.lbl_count_ops)
         lay_l.addLayout(head_l)
 
-        hint_l = QLabel("Cuentas registradas en config/usuarios.json con acceso al sistema.")
+        hint_l = QLabel("Cuentas persistidas en SQLite con acceso al sistema.")
         hint_l.setProperty("class", "muted-hint")
         hint_l.setWordWrap(True)
         lay_l.addWidget(hint_l)
@@ -308,15 +307,13 @@ class VistaConfiguracion(QWidget):
         return scroll
 
     def _leer_usuarios(self) -> dict[str, str]:
-        if not RUTA_USUARIOS.exists():
-            return {}
-        with open(RUTA_USUARIOS, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with Database() as database:
+            database.migrate_json(RUTA_USUARIOS, "users")
+            return database.get_users()
 
     def _guardar_usuarios(self, usuarios: dict[str, str]) -> None:
-        RUTA_USUARIOS.parent.mkdir(parents=True, exist_ok=True)
-        with open(RUTA_USUARIOS, "w", encoding="utf-8") as f:
-            json.dump(usuarios, f, indent=4, ensure_ascii=False)
+        with Database() as database:
+            database.set_users(usuarios)
 
     def _cargar_lista_operadores(self, seleccionar: str | None = None) -> None:
         usuarios = self._leer_usuarios()
@@ -601,12 +598,13 @@ class VistaConfiguracion(QWidget):
         lbl_log_t.setProperty("class", "field-label")
         lay_hub.addWidget(lbl_log_t)
 
-        txt_log = QLineEdit(str(DEFAULT_LOG_PATH))
+        txt_log = QLineEdit(str(DEFAULT_LOG_PATH) if DEFAULT_LOG_PATH else "")
         txt_log.setReadOnly(True)
         lay_hub.addWidget(txt_log)
 
         nota_hub = QLabel(
-            "Telegram y SMTP se aplican al instante. Cambiar Host o Puerto del Hub surte efecto al reiniciar la app."
+            "Los cambios de credenciales se aplican al reiniciar MonitoringHub. "
+            "Cambiar Host o Puerto también requiere reiniciarlo."
         )
         nota_hub.setProperty("class", "muted-hint")
         nota_hub.setWordWrap(True)
@@ -759,6 +757,7 @@ class VistaConfiguracion(QWidget):
             self.env_hub_host.setText(hub_host)
             self.env_hub_port.setText(hub_port)
             self.pill_hub_card.setText(f"{hub_host}:{hub_port}")
+            self._actualizar_estado_canales_localmente()
         except (OSError, RuntimeError, ValueError) as error:
             self._mostrar_banner(
                 self.banner_env,
@@ -771,22 +770,10 @@ class VistaConfiguracion(QWidget):
         if self.banner_env.isVisible():
             return
 
-        if self.hub_thread is not None:
-            try:
-                tiene_tg, tiene_smtp = self.hub_thread.recargar_canales()
-            except (OSError, RuntimeError, ValueError) as error:
-                self._mostrar_banner(
-                    self.banner_env,
-                    f"No se pudieron aplicar los valores recargados: {error}",
-                    "error",
-                )
-                return
-            self.actualizar_estado_canales(tiene_tg, tiene_smtp)
-
         self._mostrar_banner(
             self.banner_env,
-            "Configuración y destinatarios recargados desde hub/.env y el "
-            "almacenamiento compartido.",
+            "Configuración y destinatarios recargados. Los cambios de "
+            "credenciales requieren reiniciar MonitoringHub.",
             "info",
         )
 
@@ -851,22 +838,13 @@ class VistaConfiguracion(QWidget):
 
         self.pill_hub_card.setText(f"{valores['HUB_HOST']}:{valores['HUB_PORT']}")
 
-        if self.hub_thread is not None:
-            try:
-                tiene_tg, tiene_smtp = self.hub_thread.recargar_canales()
-            except (OSError, RuntimeError, ValueError) as error:
-                self._mostrar_banner(
-                    self.banner_env,
-                    f"Se guardó hub/.env, pero no se pudieron aplicar los canales: "
-                    f"{error}",
-                    "error",
-                )
-                return
-            self.actualizar_estado_canales(tiene_tg, tiene_smtp)
+        if not self._actualizar_estado_canales_localmente():
+            return
 
         self._mostrar_banner(
             self.banner_env,
-            "Configuración guardada en hub/.env y canales de alerta actualizados.",
+            "Configuración guardada en hub/.env. Reinicia MonitoringHub para "
+            "aplicar cambios de credenciales o red.",
             "ok",
         )
         self._emitir_log(
@@ -952,31 +930,32 @@ class VistaConfiguracion(QWidget):
             )
 
     def _actualizar_canales_despues_de_cambio(self) -> None:
-        if self.hub_thread is None:
-            self._mostrar_banner(
-                self.banner_env,
-                "Lista de destinatarios actualizada y compartida con el Hub.",
-                "ok",
-            )
+        if not self._actualizar_estado_canales_localmente():
             return
 
+        self._mostrar_banner(
+            self.banner_env,
+            "Lista de destinatarios actualizada en SQLite.",
+            "ok",
+        )
+
+    def actualizar_estado_canales_localmente(self) -> None:
+        _ = self._actualizar_estado_canales_localmente()
+
+    def _actualizar_estado_canales_localmente(self) -> bool:
         try:
-            tiene_tg, tiene_smtp = self.hub_thread.recargar_canales()
+            tiene_tg, tiene_smtp = leer_estado_canales(override=True)
         except (OSError, RuntimeError, ValueError) as error:
             self._mostrar_banner(
                 self.banner_env,
-                f"El destinatario se guardó, pero no se pudieron aplicar "
-                f"los canales: {error}",
+                f"No se pudo determinar el estado de los canales: {error}",
                 "error",
             )
-            return
+            return False
 
         self.actualizar_estado_canales(tiene_tg, tiene_smtp)
-        self._mostrar_banner(
-            self.banner_env,
-            "Lista de destinatarios actualizada y compartida con el Hub.",
-            "ok",
-        )
+        self.canales_configurados.emit(tiene_tg, tiene_smtp)
+        return True
 
     # =========================================================================
     # PESTAÑA 3: APARIENCIA / TEMA VISUAL
@@ -1007,7 +986,7 @@ class VistaConfiguracion(QWidget):
 
         lbl_d = QLabel(
             "Elige entre modo oscuro neutro o modo claro. El cambio se aplica al instante "
-            "y se guarda automáticamente en config/preferencias.json."
+            "y se guarda automáticamente en la base de datos SQLite."
         )
         lbl_d.setProperty("class", "muted-hint")
         lbl_d.setWordWrap(True)

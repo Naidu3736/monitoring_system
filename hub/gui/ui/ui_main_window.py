@@ -1,11 +1,13 @@
 # pyright: reportUninitializedInstanceVariable=false
 
-import json
+import sqlite3
+from collections import deque
 from datetime import datetime
 from functools import partial
+from html import escape
 from pathlib import Path
-from typing import Any
 
+from hub.database import Database
 from PyQt6.QtCore import QPoint, Qt, QTimer
 from PyQt6.QtGui import QCloseEvent, QColor, QFont, QKeySequence, QMouseEvent, QShortcut
 from PyQt6.QtWidgets import (
@@ -25,13 +27,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..services.hub_bridge import DEFAULT_LOG_PATH, HubServerThread
+from ..services.hub_config import DEFAULT_LOG_PATH
 from .card_pc import TarjetaPC
 from .config_view import VistaConfiguracion
 from .login import VistaLogin, repolir_widget
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RUTA_PREFERENCIAS = BASE_DIR / "config" / "preferencias.json"
+RUTA_LABS = BASE_DIR / "config" / "laboratorios.json"
 
 
 class BarraVentana(QFrame):
@@ -125,16 +128,19 @@ class DashboardPrincipal(QMainWindow):
         self.datos_laboratorios: dict[str, dict[str, list[str]]] = {}
         self.tarjetas_map: dict[str, TarjetaPC] = {}
         self.btns_tabs: dict[str, QPushButton] = {}
-        self.peers_por_pc: dict[str, str] = {}
-        self.conexiones_activas: int = 0
+        self.pcs_online: set[str] = set()
         self.pc_seleccionada: str | None = None
         self.pcs_en_alerta: set[str] = set()
         self.fase_parpadeo: bool = False
         self.tiene_tg_configurado: bool = False
         self.tiene_smtp_configurado: bool = False
         self._sesion_activa: bool = False
-        self.hub_thread: HubServerThread | None = None
         self.dashboard_root: QWidget | None = None
+        self._ids_logs_mostrados: set[int] = set()
+        self._orden_ids_logs: deque[int] = deque()
+        self._ultimo_log_id: int = 0
+        self._error_logs_db: bool = False
+        self._logs_database: Database | None = None
 
         # Contenedor raíz: barra integrada minimalista + stack principal (0 = Login, 1 = Dashboard)
         shell = QWidget()
@@ -171,6 +177,10 @@ class DashboardPrincipal(QMainWindow):
         self.timer_parpadeo = QTimer(self)
         self.timer_parpadeo.timeout.connect(self._toggle_parpadeo)
 
+        self.timer_logs = QTimer(self)
+        self.timer_logs.setInterval(1000)
+        self.timer_logs.timeout.connect(self._actualizar_logs_desde_db)
+
         if usuario_actual:
             self._al_iniciar_sesion(usuario_actual)
         else:
@@ -187,21 +197,14 @@ class DashboardPrincipal(QMainWindow):
     # GESTIÓN DE TEMAS (OSCURO NEUTRO / CLARO NEUTRO)
     # =========================================================================
     def _cargar_tema_preferido(self) -> str:
-        if RUTA_PREFERENCIAS.exists():
-            try:
-                with open(RUTA_PREFERENCIAS, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                tema = str(data.get("tema", "dark")).strip().lower()
-                if tema in ("dark", "light"):
-                    return tema
-            except Exception:
-                pass
-        return "dark"
+        with Database() as database:
+            database.migrate_json(RUTA_PREFERENCIAS, "preferences")
+            tema = (database.get_setting("ui.tema", "dark") or "dark").strip().lower()
+        return tema if tema in ("dark", "light") else "dark"
 
     def _guardar_tema_preferido(self) -> None:
-        RUTA_PREFERENCIAS.parent.mkdir(parents=True, exist_ok=True)
-        with open(RUTA_PREFERENCIAS, "w", encoding="utf-8") as f:
-            json.dump({"tema": self.tema_actual}, f, indent=4)
+        with Database() as database:
+            database.set_setting("ui.tema", self.tema_actual)
 
     def _establecer_tema(self, nuevo_tema: str) -> None:
         if nuevo_tema not in ("dark", "light") or nuevo_tema == self.tema_actual:
@@ -251,10 +254,13 @@ class DashboardPrincipal(QMainWindow):
             self.dashboard_root = None
 
         self.datos_laboratorios = self._cargar_config_laboratorios()
+        self._ids_logs_mostrados.clear()
+        self._orden_ids_logs.clear()
+        self._ultimo_log_id = 0
+        self._error_logs_db = False
         self.tarjetas_map = {}
         self.btns_tabs = {}
-        self.peers_por_pc = {}
-        self.conexiones_activas = 0
+        self.pcs_online = set()
         self.pc_seleccionada = None
         self.pcs_en_alerta = set()
         self.fase_parpadeo = False
@@ -263,28 +269,17 @@ class DashboardPrincipal(QMainWindow):
         self.app_stack.addWidget(self.dashboard_root)
         self.app_stack.setCurrentWidget(self.dashboard_root)
         self._actualizar_contadores_kpi()
+        self.vista_config.actualizar_estado_canales_localmente()
 
         self.timer_parpadeo.start(450)
 
-        # Arrancar el Hub Server real en segundo plano
-        self.hub_thread = HubServerThread()
-        self.vista_config.hub_thread = self.hub_thread
-        self.hub_thread.log_signal.connect(self.agregar_log)
-        self.hub_thread.canales_configurados.connect(self._actualizar_estado_canales)
-        self.hub_thread.hub_estado_cambiado.connect(self._actualizar_estado_hub)
-        self.hub_thread.agente_conectado.connect(self._al_conectar_agente)
-        self.hub_thread.agente_desconectado.connect(self._al_desconectar_agente)
-        self.hub_thread.reporte_recibido.connect(self._procesar_reporte_hub)
-        self.hub_thread.alerta_procesada.connect(self._mostrar_resultado_alert_manager)
-        self.hub_thread.start()
-
         self._cargar_logs_previos()
+        self._actualizar_logs_desde_db()
+        self.timer_logs.start()
 
     def _cerrar_sesion(self) -> None:
         self.timer_parpadeo.stop()
-        if self.hub_thread is not None:
-            self.hub_thread.detener()
-            self.hub_thread = None
+        self.timer_logs.stop()
 
         self._sesion_activa = False
         self.usuario_actual = ""
@@ -298,20 +293,20 @@ class DashboardPrincipal(QMainWindow):
             self.dashboard_root = None
 
     def _cargar_config_laboratorios(self) -> dict[str, dict[str, list[str]]]:
-        ruta_json = BASE_DIR / "config" / "laboratorios.json"
-        if not ruta_json.exists():
-            ruta_json.parent.mkdir(parents=True, exist_ok=True)
+        with Database() as database:
+            database.migrate_json(RUTA_LABS, "laboratories")
+            laboratories = database.get_laboratories()
+        if not laboratories:
             default_labs = {
                 "LABORATORIO 01": {
                     "FILA A": ["PC-02", "PC-03", "PC-04", "PC-05", "PC-06", "PC-07"],
                     "FILA B": ["PC-08", "PC-09", "PC-10", "PC-11", "PC-12", "PC-13"]
                 }
             }
-            with open(ruta_json, "w", encoding="utf-8") as f:
-                json.dump(default_labs, f, indent=4)
+            with Database() as database:
+                database.set_laboratories(default_labs)
             return default_labs
-        with open(ruta_json, "r", encoding="utf-8") as f:
-            return json.load(f)
+        return laboratories
 
     # =========================================================================
     # CONSTRUCCIÓN DEL DASHBOARD
@@ -482,7 +477,7 @@ class DashboardPrincipal(QMainWindow):
         pill_hb.setProperty("class", "kpi-pill")
         lay_h = QHBoxLayout(pill_hb)
         lay_h.setContentsMargins(8, 2, 8, 2)
-        self.lbl_hb = QLabel("● HUB TCP: INICIANDO...")
+        self.lbl_hb = QLabel("● EVENTOS: SINCRONIZANDO SQLite")
         self.lbl_hb.setProperty("class", "kpi-text")
         self.lbl_hb.setProperty("state", "active")
         lay_h.addWidget(self.lbl_hb)
@@ -595,7 +590,7 @@ class DashboardPrincipal(QMainWindow):
         self.box_wmi = QFrame()
         self.box_wmi.setObjectName("WMIBox")
         lay_wmi = QVBoxLayout(self.box_wmi)
-        self.lbl_wmi_evento = QLabel("Monitor Hub: Escuchando eventos reales de agentes...")
+        self.lbl_wmi_evento = QLabel("Monitor Hub: sincronizando eventos desde SQLite...")
         self.lbl_wmi_evento.setProperty("class", "wmi-text")
         self.lbl_wmi_evento.setProperty("state", "normal")
         self.lbl_wmi_evento.setWordWrap(True)
@@ -644,7 +639,7 @@ class DashboardPrincipal(QMainWindow):
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
 
-        lbl = QLabel("Registro Forense de Incidentes (Sincronizado con alerts.log)")
+        lbl = QLabel("Registro Forense de Incidentes (Historial de SQLite)")
         lbl.setProperty("class", "page-title")
         layout.addWidget(lbl)
 
@@ -668,12 +663,12 @@ class DashboardPrincipal(QMainWindow):
         layout.setSpacing(12)
 
         top = QHBoxLayout()
-        lbl = QLabel("Estado de Enlace de Agentes (pc_monitoring)")
+        lbl = QLabel("Estado de agentes (SQLite)")
         lbl.setProperty("class", "page-title")
         top.addWidget(lbl)
         top.addStretch()
 
-        self.lbl_conexiones_hub = QLabel("Sockets conectados al Hub: 0")
+        self.lbl_conexiones_hub = QLabel("Equipos en línea (SQLite): 0")
         self.lbl_conexiones_hub.setProperty("class", "status-pill")
         self.lbl_conexiones_hub.setProperty("state", "info")
         top.addWidget(self.lbl_conexiones_hub)
@@ -701,18 +696,16 @@ class DashboardPrincipal(QMainWindow):
             self.tabla_red.setItem(idx, 1, QTableWidgetItem(tarjeta.lab_nombre))
             self.tabla_red.setItem(idx, 2, QTableWidgetItem(tarjeta.fila))
 
-            peer = self.peers_por_pc.get(pc_id)
-            transporte = f"TCP ({peer})" if peer else "TCP Socket (en espera)"
+            online = pc_id in self.pcs_online
+            transporte = "Estado consultado desde SQLite"
             self.tabla_red.setItem(idx, 3, QTableWidgetItem(transporte))
 
             if tarjeta.estado == "ALERTA":
                 estado_txt, tipo_color = "ALERTA ACTIVA", "alert"
-            elif tarjeta.estado == "TIMEOUT":
-                estado_txt, tipo_color = "DESCONECTADO", "warn"
-            elif peer:
-                estado_txt, tipo_color = "CONECTADO (Protegido)", "ok"
+            elif online:
+                estado_txt, tipo_color = "EN LÍNEA", "ok"
             else:
-                estado_txt, tipo_color = "EN ESPERA DE AGENTE", "muted"
+                estado_txt, tipo_color = "DESCONECTADO", "warn"
 
             estado_item = QTableWidgetItem(estado_txt)
             estado_item.setForeground(QColor(self._color_semantica(tipo_color)))
@@ -723,50 +716,237 @@ class DashboardPrincipal(QMainWindow):
             usuario_actual=self.usuario_actual,
             datos_laboratorios=self.datos_laboratorios,
             tema_actual=self.tema_actual,
-            hub_thread=None,
             log_callback=self.agregar_log,
             parent=self,
         )
         self.vista_config.topologia_modificada.connect(self._sincronizar_topologia_ui)
         self.vista_config.tema_cambiado.connect(self._establecer_tema)
+        self.vista_config.canales_configurados.connect(
+            self._actualizar_estado_canales
+        )
         return self.vista_config
 
     # =========================================================================
     # INTEGRACIÓN EN TIEMPO REAL CON HUB SERVER Y ALERT_MANAGER
     # =========================================================================
     def _cargar_logs_previos(self) -> None:
-        if DEFAULT_LOG_PATH.exists():
-            try:
-                with open(DEFAULT_LOG_PATH, "r", encoding="utf-8") as f:
-                    ultimas_lineas = [line.strip() for line in f.readlines() if line.strip()][-8:]
-                if ultimas_lineas:
-                    self.agregar_log(
-                        f"<b>--- Últimos eventos en {DEFAULT_LOG_PATH} ---</b>"
-                    )
-                    c_muted = self._color_semantica("muted")
-                    for linea in ultimas_lineas:
-                        self.console.append(f"<span style='color:{c_muted};'>{linea}</span>")
-            except Exception:
-                pass
+        try:
+            if self._logs_database is None:
+                self._logs_database = Database()
+            logs = self._logs_database.list_logs(limit=200)
+        except (OSError, sqlite3.Error) as error:
+            if self._logs_database is not None:
+                self._logs_database.close()
+                self._logs_database = None
+            self.agregar_log(
+                f"<span style='color:#f43f5e;'>"
+                f"No se pudo recuperar el historial de SQLite: "
+                f"{escape(str(error))}</span>"
+            )
+            logs = []
 
-    def _actualizar_estado_hub(self, activo: bool, detalle: str) -> None:
-        self.lbl_hb.setText(f"● HUB TCP: {detalle}")
-        self.lbl_hb.setProperty("state", "ok" if activo else "error")
+        if logs:
+            self.agregar_log(
+                f"<b>--- Historial recuperado de SQLite ({len(logs)} registros) ---</b>"
+            )
+            for entry in reversed(logs):
+                self._mostrar_entrada_log(entry)
+        else:
+            self._cargar_logs_archivo_legacy()
+
+    def _actualizar_logs_desde_db(self) -> None:
+        if not self._sesion_activa:
+            return
+
+        try:
+            if self._logs_database is None:
+                self._logs_database = Database()
+            logs = self._logs_database.list_logs_after(self._ultimo_log_id)
+            online_pcs = self._logs_database.list_online_pcs()
+        except (OSError, sqlite3.Error) as error:
+            if self._logs_database is not None:
+                self._logs_database.close()
+                self._logs_database = None
+            if not self._error_logs_db:
+                self.lbl_hb.setText("● EVENTOS: ERROR DE SQLITE")
+                self.lbl_hb.setProperty("state", "error")
+                repolir_widget(self.lbl_hb)
+                self.agregar_log(
+                    f"<span style='color:#f43f5e;'>"
+                    f"No se pudo actualizar el historial de SQLite: "
+                    f"{escape(str(error))}</span>"
+                )
+                self._error_logs_db = True
+            return
+
+        if self._error_logs_db:
+            self.agregar_log("La conexión con el historial SQLite fue restablecida.")
+            self._error_logs_db = False
+
+        self.lbl_hb.setText("● EVENTOS: SQLITE ACTUALIZADO")
+        self.lbl_hb.setProperty("state", "ok")
         repolir_widget(self.lbl_hb)
 
-    def _al_conectar_agente(self, _peer: str) -> None:
-        self.conexiones_activas += 1
-        self.lbl_conexiones_hub.setText(f"Sockets conectados al Hub: {self.conexiones_activas}")
+        known_pcs = {
+            pc
+            for rows in self.datos_laboratorios.values()
+            for pcs in rows.values()
+            for pc in pcs
+        }
+        new_pcs = {
+            str(entry["pc_name"])
+            for entry in logs
+            if entry.get("category") in {"device_event", "system_event"}
+            and entry.get("pc_name")
+        } - known_pcs
+        self.pcs_online = online_pcs
+        if new_pcs and self._logs_database is not None:
+            self.datos_laboratorios = self._logs_database.get_laboratories()
+            self._sincronizar_topologia_ui()
+        self._actualizar_estado_pcs_online()
 
-    def _al_desconectar_agente(self, pc_id: str, _peer: str) -> None:
-        self.conexiones_activas = max(0, self.conexiones_activas - 1)
-        self.lbl_conexiones_hub.setText(f"Sockets conectados al Hub: {self.conexiones_activas}")
-        if pc_id:
-            self.peers_por_pc.pop(pc_id, None)
-            tarjeta = self.tarjetas_map.get(pc_id)
-            if tarjeta is not None and tarjeta.estado != "ALERTA":
-                tarjeta.set_estado("TIMEOUT", "Conexión TCP cerrada por el agente")
-            self._poblar_tabla_red()
+        for entry in logs:
+            self._mostrar_entrada_log(entry)
+
+    def _actualizar_estado_pcs_online(self) -> None:
+        self.lbl_conexiones_hub.setText(
+            f"Equipos en línea (SQLite): {len(self.pcs_online)}"
+        )
+        for pc_id, tarjeta in self.tarjetas_map.items():
+            if tarjeta.estado == "ALERTA":
+                continue
+            nuevo_estado = "OK" if pc_id in self.pcs_online else "TIMEOUT"
+            if tarjeta.estado != nuevo_estado:
+                detalle = (
+                    "Telemetría recibida desde SQLite"
+                    if nuevo_estado == "OK"
+                    else "Sin telemetría activa"
+                )
+                tarjeta.set_estado(nuevo_estado, detalle)
+        self._poblar_tabla_red()
+
+    def _mostrar_entrada_log(self, entry: dict[str, object]) -> None:
+        log_id = entry.get("id")
+        if isinstance(log_id, int):
+            if log_id in self._ids_logs_mostrados:
+                self._ultimo_log_id = max(self._ultimo_log_id, log_id)
+                return
+            self._registrar_log_id(log_id)
+            self._ultimo_log_id = max(self._ultimo_log_id, log_id)
+
+        timestamp = str(entry.get("created_at") or "").replace("T", " ", 1)
+        level = escape(str(entry.get("level") or "INFO"))
+        category = str(entry.get("category") or "event")
+        message = escape(str(entry.get("message") or ""))
+        c_muted = self._color_semantica("muted")
+        self.console.append(
+            f"<span style='color:{c_muted};'>[{timestamp}] "
+            f"[{level}/{escape(category)}]</span> {message}"
+        )
+
+        if category not in {"device_event", "system_event"}:
+            return
+
+        pc_id = str(entry.get("pc_name") or "DESCONOCIDO")
+        lab_name = str(entry.get("lab_name") or "Sala Externa")
+        action = str(entry.get("action") or "evento").upper()
+        device_name = str(entry.get("device_name") or "Equipo")
+        details = str(entry.get("details") or "")
+        detail = (
+            f"{device_name} ({details})"
+            if details
+            else (str(entry.get("message") or device_name))
+        )
+        delivered = entry.get("delivered")
+        status = (
+            "REGISTRADO"
+            if delivered is None
+            else "ALERTA ENVIADA"
+            if bool(delivered)
+            else "ERROR DE ALERTA"
+        )
+        color = "muted" if delivered is None else "ok" if delivered else "warn"
+        self._agregar_fila_evento(
+            timestamp=timestamp,
+            pc_id=pc_id,
+            lab_name=lab_name,
+            action=action,
+            detail=detail,
+            status=status,
+            status_color=color,
+        )
+        if category == "device_event" and action.lower() == "remove":
+            self._activar_alerta_desde_log(pc_id, detail)
+
+    def _activar_alerta_desde_log(self, pc_id: str, detalle: str) -> None:
+        self.pcs_en_alerta.add(pc_id)
+        tarjeta = self.tarjetas_map.get(pc_id)
+        if tarjeta is not None:
+            tarjeta.set_estado("ALERTA", detalle)
+        self.lbl_kpi_alerta.setText("● PERÍMETRO: ALERTA CRÍTICA")
+        self.lbl_kpi_alerta.setProperty("state", "alert")
+        self.lbl_wmi_evento.setText(
+            f"[ALERTA HUB]\nNodo: {pc_id}\nEvento: {detalle}"
+        )
+        self.lbl_wmi_evento.setProperty("state", "alert")
+        repolir_widget(self.lbl_kpi_alerta)
+        repolir_widget(self.lbl_wmi_evento)
+        self._actualizar_contadores_kpi()
+        self._poblar_tabla_red()
+
+    def _registrar_log_id(self, log_id: int) -> None:
+        self._ids_logs_mostrados.add(log_id)
+        self._orden_ids_logs.append(log_id)
+        while len(self._orden_ids_logs) > 2000:
+            self._ids_logs_mostrados.discard(self._orden_ids_logs.popleft())
+
+    def _cargar_logs_archivo_legacy(self) -> None:
+        if DEFAULT_LOG_PATH is None or not DEFAULT_LOG_PATH.exists():
+            return
+        try:
+            ultimas_lineas = [
+                line.strip()
+                for line in DEFAULT_LOG_PATH.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ][-8:]
+        except OSError as error:
+            self.agregar_log(
+                f"<span style='color:#f43f5e;'>"
+                f"No se pudo recuperar el archivo de log: "
+                f"{escape(str(error))}</span>"
+            )
+            return
+
+        if ultimas_lineas:
+            self.agregar_log(
+                f"<b>--- Últimas entradas del archivo {escape(str(DEFAULT_LOG_PATH))} ---</b>"
+            )
+            c_muted = self._color_semantica("muted")
+            for linea in ultimas_lineas:
+                self.console.append(
+                    f"<span style='color:{c_muted};'>{escape(linea)}</span>"
+                )
+
+    def _agregar_fila_evento(
+        self,
+        *,
+        timestamp: str,
+        pc_id: str,
+        lab_name: str,
+        action: str,
+        detail: str,
+        status: str,
+        status_color: str,
+    ) -> None:
+        row = self.tabla_eventos.rowCount()
+        self.tabla_eventos.insertRow(row)
+        for column, value in enumerate(
+            [timestamp, pc_id, lab_name, action, detail, status]
+        ):
+            item = QTableWidgetItem(value)
+            if column == 5:
+                item.setForeground(QColor(self._color_semantica(status_color)))
+            self.tabla_eventos.setItem(row, column, item)
 
     def _actualizar_estado_canales(self, tiene_tg: bool, tiene_smtp: bool) -> None:
         self.tiene_tg_configurado = tiene_tg
@@ -783,61 +963,6 @@ class DashboardPrincipal(QMainWindow):
         repolir_widget(self.badge_email)
         self.vista_config.actualizar_estado_canales(tiene_tg, tiene_smtp)
 
-    def _procesar_reporte_hub(self, report: dict[str, Any]) -> None:
-        pc_id = str(report.get("pc_name", "DESCONOCIDO")).strip().upper()
-        device_name = str(report.get("device_name", "Periférico"))
-        action = str(report.get("action", "change")).lower()
-        sys_name = str(report.get("sys_name", "-"))
-        peer = str(report.get("peer", "")).strip()
-
-        if peer:
-            self.peers_por_pc[pc_id] = peer
-
-        detalle = f"[{action.upper()}] {device_name} ({sys_name})"
-
-        if action == "remove":
-            self.reportar_evento_alerta(pc_id, f"Action:{action}", detalle)
-            if pc_id not in self.tarjetas_map:
-                c_warn = self._color_semantica("warn")
-                self.agregar_log(
-                    f"<span style='color:{c_warn};'>Aviso: '{pc_id}' reportó extracción pero no está en el mapa actual (agrégalo en Salas).</span>"
-                )
-        else:
-            tarjeta = self.tarjetas_map.get(pc_id)
-            if tarjeta is not None and tarjeta.estado == "TIMEOUT":
-                tarjeta.set_estado("OK", detalle)
-            c_ok = self._color_semantica("ok")
-            self.agregar_log(
-                f"<span style='color:{c_ok};'>[EVENTO {action.upper()} en {pc_id}]</span> {device_name} ({sys_name})"
-            )
-            lab_nombre = tarjeta.lab_nombre if tarjeta else "Sala Externa"
-            fila_idx = self.tabla_eventos.rowCount()
-            self.tabla_eventos.insertRow(fila_idx)
-            ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            for col, val in enumerate([ahora, pc_id, lab_nombre, action.upper(), f"{device_name} ({sys_name})", "CONECTADO"]):
-                item = QTableWidgetItem(val)
-                if col == 5:
-                    item.setForeground(QColor(c_ok))
-                self.tabla_eventos.setItem(fila_idx, col, item)
-            self._poblar_tabla_red()
-
-    def _mostrar_resultado_alert_manager(self, pc_id: str, entregado: bool) -> None:
-        estado_prop = "ok" if entregado else "error"
-        estado_txt = "ENVIADO [✓]" if entregado else "ERROR [✗]"
-
-        if self.tiene_tg_configurado:
-            self.badge_telegram.setText(f"Bot Telegram: {estado_txt}")
-            self.badge_telegram.setProperty("state", estado_prop)
-            repolir_widget(self.badge_telegram)
-        if self.tiene_smtp_configurado:
-            self.badge_email.setText(f"Correo SMTP: {estado_txt}")
-            self.badge_email.setProperty("state", estado_prop)
-            repolir_widget(self.badge_email)
-
-        self.agregar_log(
-            f"AlertManager registró el incidente de <b>{pc_id}</b> en <i>alerts.log</i>."
-        )
-
     def _sincronizar_topologia_ui(self) -> None:
         pcs_validas = {
             pc
@@ -851,7 +976,7 @@ class DashboardPrincipal(QMainWindow):
         self._construir_vistas_laboratorios()
         self._poblar_tabla_red()
         self._actualizar_contadores_kpi()
-        self.agregar_log("Topología de Salas, Filas y PCs actualizada en laboratorios.json.")
+        self.agregar_log("Topología de Salas, Filas y PCs actualizada en SQLite.")
 
     def _ir_a_config_topologia(self) -> None:
         self.main_stack.setCurrentIndex(3)
@@ -892,11 +1017,8 @@ class DashboardPrincipal(QMainWindow):
         if not self.inspector_widget.isVisible():
             self._toggle_inspector()
 
-        peer = self.peers_por_pc.get(pc_id)
         self.lbl_insp_id.setText(f"{pc_id} ({tarjeta.lab_nombre})")
-        self.lbl_insp_os.setText(
-            f"Agente: pc_monitoring ({peer})" if peer else "Agente: pc_monitoring (en espera)"
-        )
+        self.lbl_insp_os.setText("Estado consultado desde SQLite")
         self.lbl_insp_ubi.setText(f"Ubicación: {tarjeta.lab_nombre} • {tarjeta.fila}")
         self.lbl_insp_perif.setText("Periféricos vigilados: Teclado, Mouse, Monitor")
 
@@ -914,7 +1036,14 @@ class DashboardPrincipal(QMainWindow):
             self.btn_desactivar.setEnabled(False)
         repolir_widget(self.lbl_insp_status)
 
-    def reportar_evento_alerta(self, pc_id: str, clase_wmi: str, detalle: str) -> None:
+    def reportar_evento_alerta(
+        self,
+        pc_id: str,
+        clase_wmi: str,
+        detalle: str,
+        *,
+        agregar_fila: bool = True,
+    ) -> None:
         self.pcs_en_alerta.add(pc_id)
         tarjeta = self.tarjetas_map.get(pc_id)
         lab_nombre = tarjeta.lab_nombre if tarjeta else "Sala Externa"
@@ -934,15 +1063,18 @@ class DashboardPrincipal(QMainWindow):
         self.lbl_wmi_evento.setProperty("state", "alert")
         repolir_widget(self.lbl_wmi_evento)
 
-        fila_idx = self.tabla_eventos.rowCount()
-        self.tabla_eventos.insertRow(fila_idx)
-        ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        c_alert = self._color_semantica("alert")
-        for col, val in enumerate([ahora, pc_id, lab_nombre, clase_wmi, detalle, "ACTIVA"]):
-            item = QTableWidgetItem(val)
-            if col == 5:
-                item.setForeground(QColor(c_alert))
-            self.tabla_eventos.setItem(fila_idx, col, item)
+        if agregar_fila:
+            fila_idx = self.tabla_eventos.rowCount()
+            self.tabla_eventos.insertRow(fila_idx)
+            ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            c_alert = self._color_semantica("alert")
+            for col, val in enumerate(
+                [ahora, pc_id, lab_nombre, clase_wmi, detalle, "ACTIVA"]
+            ):
+                item = QTableWidgetItem(val)
+                if col == 5:
+                    item.setForeground(QColor(c_alert))
+                self.tabla_eventos.setItem(fila_idx, col, item)
 
         self._poblar_tabla_red()
 
@@ -963,7 +1095,7 @@ class DashboardPrincipal(QMainWindow):
             self.lbl_kpi_alerta.setText("● PERÍMETRO: SEGURO")
             self.lbl_kpi_alerta.setProperty("state", "ok")
             repolir_widget(self.lbl_kpi_alerta)
-            self.lbl_wmi_evento.setText("Monitor Hub: Escuchando eventos reales de agentes...")
+            self.lbl_wmi_evento.setText("Monitor Hub: mostrando eventos desde SQLite.")
             self.lbl_wmi_evento.setProperty("state", "normal")
             repolir_widget(self.lbl_wmi_evento)
 
@@ -992,7 +1124,8 @@ class DashboardPrincipal(QMainWindow):
 
     def closeEvent(self, a0: QCloseEvent | None) -> None:
         self.timer_parpadeo.stop()
-        if self.hub_thread is not None:
-            self.hub_thread.detener()
-            self.hub_thread = None
+        self.timer_logs.stop()
+        if self._logs_database is not None:
+            self._logs_database.close()
+            self._logs_database = None
         super().closeEvent(a0)

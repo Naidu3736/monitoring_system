@@ -31,7 +31,7 @@ class SmtpConfig:
 class Config:
     host: str
     port: int
-    log_file: str
+    log_file: str | None
     lab_name: str
     telegram: TelegramConfig | None
     smtp: SmtpConfig | None
@@ -83,8 +83,11 @@ def _load_smtp() -> SmtpConfig | None:
     )
 
 
-def _load_alert_log_file() -> str:
-    log_file = Path(os.getenv("ALERT_LOG_FILE") or "logs/alerts.log")
+def _load_alert_log_file() -> str | None:
+    configured = os.getenv("ALERT_LOG_FILE")
+    if configured is not None and not configured.strip():
+        return None
+    log_file = Path(configured or "logs/alerts.log")
     data_directory = os.getenv("MONITORING_DATA_DIR")
     if data_directory and not log_file.is_absolute():
         log_file = Path(data_directory) / log_file

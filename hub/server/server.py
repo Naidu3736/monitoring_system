@@ -3,9 +3,10 @@ import selectors
 import socket
 from collections.abc import Callable
 from threading import Event
-from typing import TypedDict, TypeGuard
+from typing import Literal, TypedDict, TypeGuard
 
 from hub.alerts.alert_manager import AlertManager
+from hub.database import Database
 
 
 class DeviceReport(TypedDict):
@@ -15,6 +16,12 @@ class DeviceReport(TypedDict):
     sys_name: str
 
 
+class SystemEvent(TypedDict):
+    event_type: Literal["system"]
+    pc_name: str
+    action: Literal["startup", "shutdown", "reconnected", "heartbeat"]
+
+
 def _is_device_report(value: object) -> TypeGuard[DeviceReport]:
     if not isinstance(value, dict):
         return False
@@ -22,6 +29,18 @@ def _is_device_report(value: object) -> TypeGuard[DeviceReport]:
     return all(
         isinstance(value.get(field), str)
         for field in ("pc_name", "device_name", "action", "sys_name")
+    )
+
+
+def is_system_event(value: object) -> TypeGuard[SystemEvent]:
+    if not isinstance(value, dict):
+        return False
+    action = value.get("action")
+    return (
+        value.get("event_type") == "system"
+        and isinstance(value.get("pc_name"), str)
+        and isinstance(action, str)
+        and action in {"startup", "shutdown", "reconnected", "heartbeat"}
     )
 
 
@@ -46,6 +65,7 @@ class Server:
         self._socket: socket.socket | None = None
         self._sel = selectors.DefaultSelector()
         self._buffers: dict[int, bytearray] = {}
+        self._pc_names: dict[int, str] = {}
 
     def start(self) -> None:
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -85,7 +105,12 @@ class Server:
 
     def _read(self, sock: socket.socket) -> None:
         fd = sock.fileno()
-        data = sock.recv(4096)
+        try:
+            data = sock.recv(4096)
+        except OSError:
+            self._disconnect(sock)
+            return
+
         if not data:
             self._disconnect(sock)
             return
@@ -103,19 +128,26 @@ class Server:
                 except json.JSONDecodeError as error:
                     print(f"[!] JSON inválido de {sock.getpeername()}: {error}")
                     continue
-                if not _is_device_report(payload):
+                if is_system_event(payload):
+                    self._on_system_event(sock, payload)
+                elif _is_device_report(payload):
+                    self._on_message(sock, payload)
+                else:
                     print(f"[!] Reporte inválido de {sock.getpeername()}")
-                    continue
-                self._on_message(sock, payload)
 
     def _on_message(self, sock: socket.socket, report: DeviceReport) -> None:
         print(f"[<] {sock.getpeername()}: {report}")
+        pc_name = report["pc_name"].strip().upper()
+        self._pc_names[sock.fileno()] = pc_name
+        with Database() as database:
+            database.ensure_discovered_pc(pc_name)
+            database.set_pc_online(pc_name, True)
         action_labels = {
             "add": "Conectado",
             "remove": "Desconectado",
             "change": "Actualizado",
         }
-        self._alert_manager.process(
+        delivered = self._alert_manager.process(
             message=(
                 f"📍 Laboratorio: {self._lab_name}\n"
                 f"⚡ Evento: {action_labels.get(report['action'], report['action'])}\n"
@@ -124,8 +156,56 @@ class Server:
             ),
             device=report["pc_name"],
         )
+        with Database() as database:
+            _ = database.add_log(
+                level="INFO",
+                category="device_event",
+                pc_name=report["pc_name"],
+                lab_name=self._lab_name,
+                device_name=report["device_name"],
+                action=report["action"],
+                details=report["sys_name"],
+                message=f"Evento {report['action']} en {report['device_name']}",
+                delivered=delivered,
+            )
+
+    def _on_system_event(self, sock: socket.socket, event: SystemEvent) -> None:
+        pc_name = event["pc_name"].strip().upper()
+        action = event["action"]
+        self._pc_names[sock.fileno()] = pc_name
+        is_online = action != "shutdown"
+        with Database() as database:
+            database.ensure_discovered_pc(pc_name)
+            database.set_pc_online(pc_name, is_online)
+
+        if action == "heartbeat":
+            return
+
+        messages = {
+            "startup": f"El equipo {pc_name} se encendió.",
+            "shutdown": f"El equipo {pc_name} se está apagando.",
+            "reconnected": f"El equipo {pc_name} se reconectó al Hub.",
+        }
+        message = messages[action]
+        delivered: bool | None = None
+        if action in {"startup", "shutdown"}:
+            delivered = self._alert_manager.process(message=message, device=pc_name)
+        with Database() as database:
+            _ = database.add_log(
+                level="INFO",
+                category="system_event",
+                pc_name=pc_name,
+                device_name="Equipo",
+                action=action,
+                message=message,
+                delivered=delivered,
+            )
 
     def _disconnect(self, sock: socket.socket) -> None:
+        pc_name = self._pc_names.pop(sock.fileno(), "")
+        if pc_name:
+            with Database() as database:
+                database.set_pc_online(pc_name, False)
         _ = self._buffers.pop(sock.fileno(), None)
         _ = self._sel.unregister(sock)
         sock.close()

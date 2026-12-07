@@ -1,9 +1,10 @@
 # Interfaz de monitoreo
 
-Aplicación de escritorio PyQt6 integrada con el backend actual de `hub/`. La
-interfaz inicia el servidor TCP, muestra los reportes de `pc_monitoring` y
-permite administrar la topología, operadores, credenciales de alerta y listas
-de destinatarios.
+Aplicación de escritorio PyQt6 integrada con el backend actual de `hub/`. El
+servidor TCP se ejecuta por separado con `python -m hub.main`; la interfaz no
+recibe conexiones de agentes y consulta en SQLite los eventos y el estado de
+los equipos. También permite administrar la topología, operadores,
+credenciales de alerta y listas de destinatarios.
 
 ## Requisitos
 
@@ -22,13 +23,19 @@ Desde la raíz del repositorio:
 
 ```powershell
 Copy-Item hub\.env.example hub\.env
+python -m hub.main
+```
+
+En otra terminal, inicia la interfaz:
+
+```powershell
 python -m hub.gui
 ```
 
 Edita `hub/.env` o usa **Configuración del Sistema → Alertas y Hub** para
 configurar la dirección y el puerto del Hub, el token de Telegram y las
-credenciales SMTP. El Hub escucha por defecto en `0.0.0.0:5050`. Reinicia la
-aplicación después de cambiar su host o puerto.
+credenciales SMTP. El Hub escucha por defecto en `0.0.0.0:5050`. Reinicia el
+proceso `python -m hub.main` después de cambiar su host o puerto.
 
 La primera ejecución crea la configuración local de la interfaz en
 `hub/gui/config/`. Si no existe un usuario, se crea `admin` con contraseña
@@ -38,8 +45,8 @@ La primera ejecución crea la configuración local de la interfaz en
 
 Los correos y chat IDs se agregan o quitan desde la pestaña **Alertas y Hub**.
 La interfaz y el comando `hub.manage_recipients` comparten el archivo
-`hub/.alert_recipients.json`, por lo que los cambios hechos con cualquiera de
-los dos métodos se reflejan al pulsar **Recargar valores**. La interfaz
+la base de datos SQLite compartida, por lo que los cambios hechos con cualquiera
+de los dos métodos se reflejan al pulsar **Recargar valores**. La interfaz
 actualiza los canales activos después de cada cambio hecho desde la propia UI.
 
 También se pueden administrar desde la raíz del repositorio:
@@ -59,7 +66,7 @@ credenciales; el token del bot y las credenciales SMTP permanecen en
 
 En cada equipo supervisado, instala las dependencias del agente y configura
 `pc_monitoring/.env` a partir de `pc_monitoring/.env.example`. `SERVER_HOST`
-debe ser la dirección IP del equipo que ejecuta la interfaz y `SERVER_PORT`
+debe ser la dirección IP del equipo que ejecuta el Hub y `SERVER_PORT`
 debe coincidir con `HUB_PORT`:
 
 ```powershell
@@ -68,8 +75,13 @@ Copy-Item pc_monitoring\.env.example pc_monitoring\.env
 python -m pc_monitoring.main
 ```
 
-El historial de alertas se guarda en `logs/alerts.log` por defecto. Se puede
-cambiar con `ALERT_LOG_FILE` en `hub/.env`.
+En Windows, el cliente escucha el fin de sesión del sistema y notifica el
+apagado al Hub antes de cerrar; el Hub debe estar accesible para registrar el
+evento.
+
+El historial consultable se guarda en `monitoring.db`. Los archivos `.log`
+son opcionales: `ALERT_LOG_FILE=logs/alerts.log` mantiene una copia técnica
+legible; si se deja vacío, no se crea el archivo de respaldo.
 
 ## Dependencias
 

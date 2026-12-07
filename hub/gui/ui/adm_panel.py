@@ -1,9 +1,9 @@
 # pyright: reportUninitializedInstanceVariable=false
 
-import json
 import re
 from pathlib import Path
 
+from hub.database import Database
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -299,9 +299,8 @@ class WidgetTopologiaLabs(QWidget):
         return str(val) if val else None
 
     def _guardar_json(self) -> None:
-        RUTA_LABS.parent.mkdir(parents=True, exist_ok=True)
-        with open(RUTA_LABS, "w", encoding="utf-8") as f:
-            json.dump(self.datos, f, indent=4, ensure_ascii=False)
+        with Database() as database:
+            database.set_laboratories(self.datos)
         self.topologia_modificada.emit()
 
     def _actualizar_totales(self) -> None:
